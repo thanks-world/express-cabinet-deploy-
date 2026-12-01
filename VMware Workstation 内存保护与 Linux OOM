@@ -1,0 +1,1310 @@
+# VMware Workstation 内存保护与 Linux OOM 管理综合技术文档
+
+**文档类型：** 技术解决方案、实施报告、运维手册、知识学习手册  
+**实施平台：** Ubuntu Linux  
+**虚拟化平台：** VMware Workstation 26.0.1  
+**文档版本：** V1.0  
+**实施日期：** 2026-12-01
+
+---
+
+# 第一部分：项目背景与问题定义
+
+## 1.1 项目背景
+
+在日常 Linux 运维、Ansible 自动化、服务器部署和网络实验中，需要同时运行多台 Linux 虚拟机。
+
+本项目主要使用 VMware Workstation 管理五台 Linux 实验服务器：
+
+| 虚拟机 | vCPU | 内存 | 用途 |
+|---|---:|---:|---|
+| server1 | 6 | 6112MB | 主要控制节点 |
+| server2 | 4 | 4096MB | 业务服务器 |
+| server3 | 2 | 2048MB | 实验服务器 |
+| server4 | 2 | 2048MB | 实验服务器 |
+| server5 | 2 | 2048MB | 实验服务器 |
+| 合计 | 16 | 16352MB | 五台服务器 |
+
+五台虚拟机分配的内存合计约为16GB。
+
+宿主机物理内存只有16GB，因此虚拟机内存配置总量已经接近甚至超过宿主机可用物理内存。
+
+这意味着：
+
+- 多台虚拟机同时运行时，宿主机内存压力较大。
+- VMware 进程需要与 Ubuntu 桌面、系统服务共享物理内存。
+- Linux 可能使用 Swap 缓解内存压力。
+- 当内存压力持续达到 systemd-oomd 的触发条件时，VMware 可能被主动终止。
+
+本项目的目标不是简单地增加 Swap，而是建立一套能够持续监控 VMware 进程、降低其被 systemd-oomd 选择终止的概率，并改善宿主机内存承载能力的保护机制。
+
+## 1.2 核心问题
+
+此前出现的问题是：
+
+五台虚拟机同时运行时，VMware Workstation 偶尔被系统终止，导致实验环境中断。
+
+这类故障可能造成：
+
+1. 虚拟机意外停止。
+2. Ansible 自动化任务中断。
+3. SSH 会话断开。
+4. 正在执行的软件安装或配置任务失败。
+5. 实验环境需要重新启动。
+6. 未保存的数据可能丢失。
+
+因此，需要先确认真正的终止原因，而不是直接修改系统参数。
+
+---
+
+# 第二部分：故障根因分析
+
+## 2.1 systemd-oomd 是什么
+
+systemd-oomd 是 Linux systemd 提供的用户空间内存压力管理服务。
+
+它能够通过 PSI（Pressure Stall Information）监控内存压力。
+
+当某个受监控的 cgroup 长时间处于严重内存压力状态时，systemd-oomd 可以选择一个合适的 cgroup，并终止其中的进程，以缓解系统内存压力。
+
+它与传统 Linux Kernel OOM Killer 并不相同。
+
+| 对比项目 | systemd-oomd | Kernel OOM Killer |
+|---|---|---|
+| 运行位置 | 用户空间 | Linux 内核 |
+| 主要判断依据 | PSI 内存压力 | 内存分配失败等内核条件 |
+| 监控对象 | cgroup | 系统内存分配及进程 |
+| 终止方式 | 终止选定的 cgroup | 选择进程并终止 |
+| 主要目标 | 提前缓解严重内存压力 | 处理内核无法满足的内存分配需求 |
+
+## 2.2 本次故障的证据
+
+此前通过以下命令查看系统日志：
+
+```bash
+journalctl -u systemd-oomd -b -o cat --no-pager
+```
+
+发现类似记录：
+
+```text
+Killed /user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-vmware\x2dworkstation-10745.scope due to memory pressure
+
+Current Memory Usage: 6.1G
+```
+
+还出现过：
+
+```text
+Killed ...app-gnome-vmware\x2dworkstation-86049.scope...
+
+Current Memory Usage: 8G
+```
+
+这些日志说明：
+
+systemd-oomd 曾经因为内存压力选择 VMware 对应的 Scope，并终止该 Scope。
+
+因此，本次已经有明确证据表明：
+
+**此前 VMware 被终止的故障至少有一部分是 systemd-oomd 造成的。**
+
+但这不代表未来所有 VMware 终止都一定来自 systemd-oomd。
+
+如果再次发生故障，还需要分别检查：
+
+- systemd-oomd 日志。
+- 内核 OOM 日志。
+- VMware 自身日志。
+- 存储设备和文件系统状态。
+- 虚拟机进程退出状态。
+
+## 2.3 检查 systemd-oomd
+
+查看服务状态：
+
+```bash
+systemctl status systemd-oomd
+```
+
+查看当前 OOM 配置：
+
+```bash
+cat /etc/systemd/oomd.conf
+```
+
+查看 systemd-oomd 监控状态：
+
+```bash
+oomctl
+```
+
+查看 PSI：
+
+```bash
+cat /proc/pressure/memory
+```
+
+查看系统内存：
+
+```bash
+free -h
+```
+
+查看内核是否发生 OOM：
+
+```bash
+sudo journalctl -k -b --no-pager |
+grep -iE 'oom|out of memory|killed process'
+```
+
+查看 systemd-oomd 是否终止过 VMware：
+
+```bash
+journalctl -u systemd-oomd -b --no-pager |
+grep -iE 'vmware|killed|memory pressure'
+```
+
+---
+
+# 第三部分：整体解决方案设计
+
+## 3.1 方案设计目标
+
+本项目采用三个主要方向：
+
+1. 降低 VMware 被 systemd-oomd 选择终止的概率。
+2. 增加宿主机 Swap 缓冲空间。
+3. 建立自动化保护机制，使 VMware 启动后能够自动获得保护设置。
+
+整体结构：
+
+```text
+Ubuntu Host
+│
+├── Physical Memory
+│   └── 16GB RAM
+│
+├── Swap
+│   ├── /swap.img
+│   │   └── 4GB
+│   │
+│   └── /swap-extra.img
+│       └── 36GB
+│
+├── systemd-oomd
+│   └── PSI Memory Pressure Monitoring
+│
+├── User Slice
+│   └── user@1000.service
+│       │
+│       └── VMware Workstation Scope
+│           ├── vmware
+│           ├── vmware-tray
+│           └── vmware-vmx
+│
+└── VMware OOM Guard
+    ├── /etc/vmware-oom-guard.sh
+    └── vmware-oom-guard.service
+```
+
+## 3.2 方案一：使用 ManagedOOMPreference=omit
+
+这是本项目最重要的保护措施之一。
+
+systemd 支持通过 cgroup 的 ManagedOOMPreference 属性影响 systemd-oomd 的选择行为。
+
+主要选项包括：
+
+| 设置 | 含义 |
+|---|---|
+| none | 不指定特殊偏好 |
+| avoid | 尽量避免选择该 cgroup |
+| omit | 不将该 cgroup 作为 systemd-oomd 的终止目标 |
+| kill | 表示可以优先考虑该 cgroup |
+
+本项目使用：
+
+```ini
+ManagedOOMPreference=omit
+```
+
+它的作用是：
+
+要求 systemd-oomd 不主动选择该 Scope 作为终止目标。
+
+注意：
+
+这并不意味着 VMware 获得了物理内存预留，也不能防止 Linux Kernel OOM Killer 终止 VMware。
+
+## 3.3 为什么需要针对 VMware Scope 设置
+
+VMware Workstation 通常会创建对应的 systemd Scope。
+
+例如：
+
+```text
+app-gnome-vmware\x2dworkstation-152366.scope
+```
+
+通过以下命令可以查看 VMware PID：
+
+```bash
+pgrep -af '/usr/lib/vmware/bin/vmware'
+```
+
+获取主进程 PID：
+
+```bash
+PID=$(pgrep -fo '^/usr/lib/vmware/bin/vmware$')
+```
+
+查看对应 cgroup：
+
+```bash
+cat "/proc/$PID/cgroup"
+```
+
+查看对应 Scope：
+
+```bash
+CGROUP=$(awk -F: '$1=="0"{print $3}' "/proc/$PID/cgroup")
+
+UNIT=$(basename "$CGROUP")
+
+echo "$UNIT"
+```
+
+查看 Scope 属性：
+
+```bash
+systemctl --user show "$UNIT" \
+    -p ActiveState \
+    -p ManagedOOMPreference
+```
+
+## 3.4 手动设置保护
+
+可以使用：
+
+```bash
+systemctl --user set-property --runtime \
+    "$UNIT" ManagedOOMPreference=omit
+```
+
+验证：
+
+```bash
+systemctl --user show "$UNIT" \
+    -p ManagedOOMPreference
+```
+
+预期结果：
+
+```text
+ManagedOOMPreference=omit
+```
+
+这里使用 `--runtime`，表示设置只在当前运行时有效。
+
+当 Scope 消失后，这个设置也会随之消失。
+
+因此，需要自动化保护脚本处理 VMware 重新启动后的新 Scope。
+
+---
+
+# 第四部分：Swap 扩容实施
+
+## 4.1 为什么需要 Swap
+
+Swap 是 Linux 使用磁盘空间提供的虚拟内存机制。
+
+当物理内存不足时，Linux 可以将部分内存页换出到 Swap。
+
+Swap 能够缓解物理内存不足，但它并不能代替真正的物理内存。
+
+特别是 VMware 运行大型虚拟机时，如果频繁发生内存换入换出，会导致明显的性能下降。
+
+## 4.2 原有 Swap
+
+原有配置：
+
+```text
+/swap.img
+容量：4GB
+```
+
+## 4.3 新增 36GB Swap
+
+新增文件：
+
+```text
+/swap-extra.img
+```
+
+创建步骤：
+
+```bash
+sudo fallocate -l 36G /swap-extra.img
+```
+
+设置权限：
+
+```bash
+sudo chmod 600 /swap-extra.img
+```
+
+创建 Swap：
+
+```bash
+sudo mkswap /swap-extra.img
+```
+
+启用 Swap：
+
+```bash
+sudo swapon --priority 0 /swap-extra.img
+```
+
+检查：
+
+```bash
+swapon --show
+```
+
+## 4.4 Swap 优先级
+
+本项目最终采用：
+
+| Swap | 容量 | 优先级 |
+|---|---:|---:|
+| /swap-extra.img | 36GB | 0 |
+| /swap.img | 4GB | -1 |
+| 合计 | 40GB | — |
+
+Linux Swap 优先级数值越高，越优先使用。
+
+因此，优先级为 0 的 `/swap-extra.img` 会优先于优先级为 -1 的 `/swap.img` 使用。
+
+## 4.5 设置开机自动启用
+
+先备份 fstab：
+
+```bash
+sudo cp -a /etc/fstab \
+    "/etc/fstab.backup-for-defend-OOM-to-add-36G-SWAP"
+```
+
+增加配置：
+
+```bash
+echo '/swap-extra.img none swap sw,pri=0 0 0' |
+sudo tee -a /etc/fstab
+```
+
+检查：
+
+```bash
+grep -n swap /etc/fstab
+```
+
+检查当前 Swap：
+
+```bash
+swapon --show
+```
+
+检查内存：
+
+```bash
+free -h
+```
+
+## 4.6 当前实施结果
+
+已经验证：
+
+```text
+NAME            TYPE SIZE USED PRIO
+/swap.img       file   4G 1.5G   -1
+/swap-extra.img file  36G 1.1M    0
+```
+
+系统显示：
+
+```text
+Swap: 39Gi
+```
+
+这是因为系统显示值经过单位换算和取整。
+
+实际配置为4GB加36GB，合计40GB。
+
+## 4.7 Swap 使用风险
+
+需要特别注意：
+
+增加 Swap 并不意味着系统能够稳定运行40GB以上的实际工作集。
+
+如果物理内存不足，系统大量使用 Swap，可能发生：
+
+- VMware 虚拟机响应变慢。
+- SSH 操作延迟。
+- Ansible 执行速度下降。
+- GNOME 桌面卡顿。
+- 磁盘持续读写。
+- 严重情况下发生 Swap Thrashing。
+
+因此，Swap 是缓冲机制，不是无限扩容物理内存的办法。
+
+---
+
+# 第五部分：VMware 自动保护机制
+
+## 5.1 为什么需要自动保护
+
+VMware 每次启动时可能创建新的 Scope。
+
+例如：
+
+```text
+第一次启动：
+app-gnome-vmware\x2dworkstation-152366.scope
+
+第二次启动：
+app-gnome-vmware\x2dworkstation-180520.scope
+```
+
+旧 Scope 的运行时属性不会自动应用到新 Scope。
+
+所以需要自动检测 VMware 主进程，并为新的 Scope 设置保护属性。
+
+## 5.2 自动保护脚本
+
+脚本路径：
+
+```text
+/etc/vmware-oom-guard.sh
+```
+
+当前部署内容：
+
+```bash
+#!/usr/bin/env bash
+
+set -u
+
+log() {
+    logger -t vmware-oom-guard -- "$*"
+}
+
+log "VMware OOM 自动保护监控启动"
+
+while true; do
+
+    while IFS= read -r PID; do
+
+        [ -n "$PID" ] || continue
+        [ -r "/proc/$PID/cgroup" ] || continue
+
+        CGROUP=$(awk -F: '$1=="0"{print $3}' "/proc/$PID/cgroup")
+        [ -n "$CGROUP" ] || continue
+
+        UNIT=$(basename "$CGROUP")
+
+        STATE=$(systemctl --user show "$UNIT" \
+            -p ActiveState --value 2>/dev/null || true)
+
+        [ "$STATE" = "active" ] || continue
+
+        CURRENT=$(systemctl --user show "$UNIT" \
+            -p ManagedOOMPreference --value 2>/dev/null || true)
+
+        if [ "$CURRENT" != "omit" ]; then
+            if systemctl --user set-property --runtime \
+                "$UNIT" ManagedOOMPreference=omit; then
+
+                log "保护成功：PID=$PID UNIT=$UNIT"
+            else
+                log "保护失败：PID=$PID UNIT=$UNIT"
+            fi
+        fi
+
+    done < <(pgrep -f '^/usr/lib/vmware/bin/vmware$' || true)
+
+    sleep 3
+done
+```
+
+## 5.3 脚本工作原理
+
+整个脚本分为几个步骤。
+
+### 第一步：检测 VMware 主进程
+
+```bash
+pgrep -f '^/usr/lib/vmware/bin/vmware$'
+```
+
+寻找 VMware Workstation 主程序。
+
+### 第二步：读取进程所属 cgroup
+
+```bash
+cat "/proc/$PID/cgroup"
+```
+
+通过 cgroup 路径识别 VMware 对应的 Scope。
+
+### 第三步：确认 Scope 状态
+
+```bash
+systemctl --user show "$UNIT" \
+    -p ActiveState --value
+```
+
+只处理处于 active 状态的 Scope。
+
+### 第四步：检查保护属性
+
+```bash
+systemctl --user show "$UNIT" \
+    -p ManagedOOMPreference --value
+```
+
+如果已经是：
+
+```text
+omit
+```
+
+则不重复设置。
+
+### 第五步：设置保护属性
+
+```bash
+systemctl --user set-property --runtime \
+    "$UNIT" ManagedOOMPreference=omit
+```
+
+### 第六步：写入系统日志
+
+```bash
+logger -t vmware-oom-guard
+```
+
+这样可以通过 journalctl 查看保护记录。
+
+## 5.4 systemd 用户级服务
+
+服务路径：
+
+```text
+/etc/systemd/user/vmware-oom-guard.service
+```
+
+配置：
+
+```ini
+[Unit]
+Description=VMware Workstation systemd-oomd Protection
+Documentation=man:systemd.resource-control(5)
+
+[Service]
+Type=simple
+ExecStart=/etc/vmware-oom-guard.sh
+Restart=always
+RestartSec=3
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+## 5.5 服务启用方式
+
+重新加载：
+
+```bash
+systemctl --user daemon-reload
+```
+
+项目中已经将全局启动链接放在：
+
+```text
+/etc/systemd/user/default.target.wants/
+```
+
+链接指向：
+
+```text
+../vmware-oom-guard.service
+```
+
+检查：
+
+```bash
+systemctl --user status vmware-oom-guard.service
+```
+
+检查属性：
+
+```bash
+systemctl --user show vmware-oom-guard.service \
+    -p FragmentPath \
+    -p UnitFileState \
+    -p ActiveState \
+    -p SubState \
+    -p MainPID
+```
+
+## 5.6 自动保护服务当前验收情况
+
+已经验证：
+
+```text
+FragmentPath=/etc/systemd/user/vmware-oom-guard.service
+UnitFileState=enabled
+ActiveState=active
+SubState=running
+```
+
+脚本进程：
+
+```text
+bash /etc/vmware-oom-guard.sh
+```
+
+保护服务资源占用：
+
+```text
+MemoryCurrent=3407872
+```
+
+日志：
+
+```text
+VMware OOM 自动保护监控启动
+```
+
+VMware Scope：
+
+```text
+ActiveState=active
+ManagedOOMPreference=omit
+```
+
+目前可以确认：
+
+- 自动保护脚本存在。
+- systemd 用户级服务正在运行。
+- VMware Scope 已经获得 omit 设置。
+- 自动保护日志能够正常记录。
+
+但尚未完成注销、重新登录、重启和长期高负载条件下的完整稳定性验收。
+
+---
+
+# 第六部分：Linux 内存管理核心知识
+
+## 6.1 Linux 内存组成
+
+Linux 的内存不能简单理解为：
+
+```text
+程序使用的内存 + 空闲内存
+```
+
+Linux 会利用空闲内存作为文件缓存，提高系统性能。
+
+常见字段：
+
+| 字段 | 含义 |
+|---|---|
+| MemTotal | 系统可管理的总内存 |
+| MemFree | 当前完全空闲的内存 |
+| MemAvailable | 估算可以提供给新程序的内存 |
+| Buffers | 块设备缓冲 |
+| Cached | 文件页缓存 |
+| Shmem | 共享内存和 tmpfs 等使用量 |
+| SwapTotal | Swap 总容量 |
+| SwapFree | Swap 剩余容量 |
+
+查看：
+
+```bash
+free -h
+```
+
+查看详细信息：
+
+```bash
+cat /proc/meminfo
+```
+
+需要重点关注：
+
+```text
+MemAvailable
+SwapFree
+Cached
+Shmem
+```
+
+其中 `MemAvailable` 通常比 `MemFree` 更适合用于判断系统是否还有可用内存。
+
+## 6.2 什么是 OOM
+
+OOM 是 Out Of Memory 的缩写。
+
+当系统无法满足内存分配需求时，可能进入 OOM 处理流程。
+
+Linux Kernel OOM Killer 会选择进程终止，以释放内存。
+
+但 systemd-oomd 可能在内存压力严重时提前终止某个 cgroup。
+
+因此：
+
+OOM 和内存压力是相关概念，但不能混为一谈。
+
+## 6.3 什么是 PSI
+
+PSI 是 Pressure Stall Information。
+
+它用于衡量系统因为资源不足而产生的等待压力。
+
+查看：
+
+```bash
+cat /proc/pressure/memory
+```
+
+典型输出：
+
+```text
+some avg10=0.20 avg60=0.10 avg300=0.05 total=...
+full avg10=0.00 avg60=0.00 avg300=0.00 total=...
+```
+
+主要指标：
+
+- some：至少有部分任务因为内存资源不足而发生停顿。
+- full：所有非空闲任务同时因为内存资源不足而停顿。
+
+`avg10`、`avg60`、`avg300` 分别表示不同时间窗口的平均压力。
+
+PSI 可以帮助识别：
+
+- 内存压力是否正在上升。
+- 系统是否出现明显等待。
+- 是否需要调整工作负载。
+- 是否需要告警。
+
+## 6.4 什么是 cgroup
+
+cgroup 是 Linux Control Groups 的缩写。
+
+它允许系统对进程组进行资源管理。
+
+例如：
+
+```text
+user.slice
+└── user-1000.slice
+    └── user@1000.service
+        └── app.slice
+            └── VMware Scope
+```
+
+每一层都可以关联资源管理属性。
+
+查看进程所属 cgroup：
+
+```bash
+cat /proc/PID/cgroup
+```
+
+查看当前 cgroup 挂载：
+
+```bash
+findmnt -t cgroup2
+```
+
+查看 cgroup v2 根目录：
+
+```bash
+ls /sys/fs/cgroup
+```
+
+## 6.5 什么是 Slice、Scope 和 Service
+
+| 类型 | 用途 |
+|---|---|
+| Slice | 组织和管理一组 cgroup |
+| Service | 管理由 systemd 启动的服务进程 |
+| Scope | 管理由 systemd 外部启动或注册的进程组 |
+
+VMware Workstation 的图形启动程序可能对应一个动态 Scope。
+
+因此，本项目针对 VMware Scope 设置保护属性，而不是直接修改整个用户 Slice。
+
+这样能够减少对其他用户程序的影响。
+
+---
+
+# 第七部分：当前系统运维手册
+
+## 7.1 查看 VMware 进程
+
+```bash
+pgrep -af vmware
+```
+
+查看主进程：
+
+```bash
+pgrep -af '^/usr/lib/vmware/bin/vmware$'
+```
+
+查看虚拟机进程：
+
+```bash
+pgrep -af vmware-vmx
+```
+
+## 7.2 查看保护服务
+
+```bash
+systemctl --user status vmware-oom-guard.service
+```
+
+查看服务日志：
+
+```bash
+journalctl --user \
+    -u vmware-oom-guard.service \
+    -b --no-pager
+```
+
+查看保护脚本日志：
+
+```bash
+journalctl -t vmware-oom-guard \
+    -b --no-pager
+```
+
+## 7.3 查看 VMware Scope 保护状态
+
+```bash
+PID=$(pgrep -fo '^/usr/lib/vmware/bin/vmware$')
+
+if [ -n "$PID" ]; then
+
+    CGROUP=$(awk -F: '$1=="0"{print $3}' "/proc/$PID/cgroup")
+
+    UNIT=$(basename "$CGROUP")
+
+    echo "PID=$PID"
+    echo "UNIT=$UNIT"
+
+    systemctl --user show "$UNIT" \
+        -p ActiveState \
+        -p ManagedOOMPreference
+
+else
+    echo "VMware 主进程未运行"
+fi
+```
+
+## 7.4 查看 Swap
+
+```bash
+swapon --show
+```
+
+```bash
+free -h
+```
+
+## 7.5 查看内存压力
+
+```bash
+cat /proc/pressure/memory
+```
+
+## 7.6 查看 OOM 历史
+
+```bash
+journalctl -u systemd-oomd \
+    -b --no-pager
+```
+
+```bash
+sudo journalctl -k \
+    -b --no-pager |
+grep -iE 'oom|out of memory|killed process'
+```
+
+---
+
+# 第八部分：风险分析与安全边界
+
+## 8.1 ManagedOOMPreference=omit 的局限
+
+`omit` 只影响 systemd-oomd 对 cgroup 的选择。
+
+它不提供：
+
+- 物理内存预留。
+- 内核 OOM 保护。
+- 进程绝对保护。
+- 虚拟机无限内存。
+- 磁盘空间保护。
+
+因此不能认为 VMware 已经完全不会被终止。
+
+## 8.2 自动保护脚本的局限
+
+当前脚本每3秒检查一次 VMware。
+
+这意味着：
+
+VMware 启动后，可能存在最多约3秒的保护设置延迟。
+
+在极端内存压力下，systemd-oomd 可能在保护属性应用之前就采取行动。
+
+此外，当前脚本匹配：
+
+```bash
+/usr/lib/vmware/bin/vmware
+```
+
+如果未来 VMware 启动路径改变，需要调整匹配规则。
+
+## 8.3 用户级服务的生命周期
+
+当前用户级服务依赖用户 systemd Manager。
+
+此前检查：
+
+```bash
+loginctl show-user "$USER" -p Linger
+```
+
+结果：
+
+```text
+Linger=no
+```
+
+这意味着用户注销后，用户管理器通常会结束。
+
+因此，当前服务已经实现登录会话中的自动启动，但尚未验证注销后的持续运行行为。
+
+是否启用 Linger，需要结合系统实际使用方式决定，不应为了保护 VMware 而直接盲目启用。
+
+## 8.4 不建议采取的措施
+
+不建议：
+
+1. 禁用 systemd-oomd。
+2. 将整个 user.slice 设置成不可终止。
+3. 随意修改全局 OOM 参数。
+4. 将所有 VMware 进程设置为 `oom_score_adj=-1000`。
+5. 关闭所有 Swap。
+6. 把 Swap 当作物理内存使用。
+7. 在没有监控的情况下继续增加虚拟机内存配置。
+
+这些措施可能将原来的局部故障扩大为整个系统不稳定。
+
+---
+
+# 第九部分：后续技术扩展规划
+
+当前方案属于基础保护版本。
+
+未来可以进一步发展为完整的 VMware 内存保护与资源管理系统。
+
+## 9.1 第一阶段：完成现有方案稳定性验收
+
+目标：
+
+确认保护机制能够在 VMware 重启、用户重新登录和系统重启后正常工作。
+
+验收项目：
+
+| 测试项目 | 验收标准 |
+|---|---|
+| VMware 正常启动 | 能够正常运行 |
+| 自动保护脚本 | 自动发现 VMware |
+| Scope 属性 | 显示 omit |
+| VMware 关闭 | 保护服务不报错 |
+| VMware 重新启动 | 新 Scope 自动获得 omit |
+| 用户重新登录 | 服务能够自动启动 |
+| 系统重启 | 服务能够自动启动 |
+| 日志 | 能够记录保护行为 |
+
+## 9.2 第二阶段：cgroup v2 深入管理
+
+研究：
+
+- MemoryCurrent
+- MemoryHigh
+- MemoryMax
+- MemorySwapMax
+- MemoryPressure
+- ManagedOOMMemoryPressure
+
+注意：
+
+MemoryHigh 和 MemoryMax 是资源限制机制。
+
+不能为了保护 VMware 就直接给 VMware 设置过低的 MemoryMax，否则可能导致虚拟机运行失败。
+
+后续应根据实际负载和物理内存容量进行设计。
+
+## 9.3 第三阶段：PSI 自动监控
+
+建立监控脚本，持续记录：
+
+```bash
+cat /proc/pressure/memory
+```
+
+并结合：
+
+```bash
+free -h
+```
+
+```bash
+swapon --show
+```
+
+实现：
+
+- 内存压力告警。
+- Swap 使用率告警。
+- PSI 趋势记录。
+- 高负载状态识别。
+- 历史数据分析。
+
+建议先监控和告警，不要在未经验证时自动杀进程或调整系统资源限制。
+
+## 9.4 第四阶段：事件驱动保护
+
+当前保护脚本使用3秒轮询。
+
+未来可以考虑使用 systemd D-Bus 接口监听：
+
+- 新 Scope 创建。
+- VMware 服务启动。
+- VMware 主进程变化。
+- Scope 状态变化。
+
+这样可以减少轮询延迟。
+
+但需要处理：
+
+- D-Bus 连接中断。
+- 用户 Manager 重启。
+- Scope 创建和属性设置之间的竞态。
+- VMware 多实例。
+- 进程异常退出。
+- 事件重复触发。
+
+事件驱动并不自动等于零延迟，仍需要可靠性测试。
+
+## 9.5 第五阶段：VMware 容量规划
+
+当前五台虚拟机分配内存约16GB，而宿主机物理内存只有16GB。
+
+这意味着当前配置缺少充足的物理内存余量。
+
+后续可以从三个方面改进：
+
+### 方案A：增加宿主机物理内存
+
+这是最直接、最有效的长期方案。
+
+### 方案B：合理安排虚拟机启动顺序
+
+根据实验任务分阶段启动，避免所有虚拟机同时进入高负载。
+
+### 方案C：建立内存使用监控
+
+统计：
+
+- 宿主机 MemAvailable。
+- VMware 进程实际内存使用。
+- 各虚拟机内存压力。
+- Swap 使用情况。
+- PSI 内存压力。
+
+再根据真实运行数据制定容量规划。
+
+---
+
+# 第十部分：项目实施验收报告
+
+## 10.1 已完成事项
+
+| 项目 | 状态 |
+|---|---|
+| 查明 systemd-oomd 曾终止 VMware | 已完成 |
+| 检查 Kernel OOM 日志 | 已执行 |
+| 创建36GB Swap | 已完成 |
+| 配置 Swap 开机自动启用 | 已完成 |
+| 调整 Swap 优先级 | 已完成 |
+| 手动设置 VMware Scope omit | 已完成 |
+| 创建自动保护脚本 | 已完成 |
+| 创建 systemd 用户级服务 | 已完成 |
+| 配置服务自动启动 | 已完成 |
+| 检查服务运行状态 | 已完成 |
+| 检查 VMware Scope 保护属性 | 已完成 |
+| 检查保护日志 | 已完成 |
+
+## 10.2 尚未完成事项
+
+| 项目 | 状态 |
+|---|---|
+| 用户注销后的持续运行验证 | 待验证 |
+| 用户重新登录后的自动启动验证 | 待验证 |
+| 系统重启后的自动保护验证 | 待验证 |
+| VMware 多次启动测试 | 待验证 |
+| 五台虚拟机同时运行的压力测试 | 待验证 |
+| 长时间运行稳定性测试 | 待验证 |
+| Kernel OOM 场景测试 | 待验证 |
+| PSI 自动告警系统 | 规划中 |
+| D-Bus 事件驱动保护 | 规划中 |
+
+## 10.3 最终技术结论
+
+本项目已经完成 VMware Workstation 基础内存保护机制的部署。
+
+通过分析 systemd-oomd 历史日志，确认此前 VMware 曾因为内存压力被 systemd-oomd 选择终止。
+
+针对这一问题，实施了：
+
+1. VMware Scope 的 `ManagedOOMPreference=omit` 设置。
+2. 36GB 额外 Swap 扩容。
+3. VMware 自动检测和保护脚本。
+4. systemd 用户级自动启动服务。
+5. 保护日志和状态检查机制。
+
+目前，自动保护服务处于运行状态，VMware Scope 已验证获得 `ManagedOOMPreference=omit`。
+
+但必须明确：
+
+**这套方案降低的是 VMware 被 systemd-oomd 选择终止的风险，并没有解决16GB物理内存承载约16GB虚拟机配置的根本容量问题。**
+
+如果五台虚拟机同时产生较高内存负载，宿主机仍可能出现严重内存压力、Swap 换页和 Kernel OOM。
+
+因此，长期稳定运行仍需要结合物理内存扩容、负载管理和持续监控。
+
+---
+
+# 附录A：日常检查一键命令
+
+下面的命令可以用于快速检查当前保护状态：
+
+```bash
+echo "========== 1. VMware 进程 =========="
+pgrep -af 'vmware|vmware-vmx' || true
+
+echo
+echo "========== 2. 自动保护服务 =========="
+systemctl --user status \
+    vmware-oom-guard.service --no-pager
+
+echo
+echo "========== 3. VMware Scope =========="
+
+PID=$(pgrep -fo '^/usr/lib/vmware/bin/vmware$')
+
+if [ -n "$PID" ]; then
+
+    CGROUP=$(awk -F: '$1=="0"{print $3}' "/proc/$PID/cgroup")
+
+    UNIT=$(basename "$CGROUP")
+
+    echo "PID=$PID"
+    echo "UNIT=$UNIT"
+
+    systemctl --user show "$UNIT" \
+        -p ActiveState \
+        -p ManagedOOMPreference
+
+else
+    echo "VMware 主进程未运行"
+fi
+
+echo
+echo "========== 4. Swap =========="
+swapon --show
+
+echo
+echo "========== 5. 内存 =========="
+free -h
+
+echo
+echo "========== 6. PSI =========="
+cat /proc/pressure/memory
+
+echo
+echo "========== 7. 保护日志 =========="
+journalctl -t vmware-oom-guard \
+    -b -n 20 --no-pager
+
+echo
+echo "========== 8. systemd-oomd =========="
+systemctl is-active systemd-oomd
+
+echo
+echo "========== 检查结束 =========="
+```
+
+# 附录B：重要技术概念速查
+
+| 技术 | 主要作用 |
+|---|---|
+| RAM | 物理内存 |
+| Swap | 磁盘交换空间 |
+| OOM | 内存不足处理 |
+| Kernel OOM Killer | 内核级进程终止机制 |
+| systemd-oomd | 用户空间内存压力管理 |
+| PSI | 资源压力指标 |
+| cgroup | 进程资源控制 |
+| Slice | cgroup 组织层级 |
+| Scope | 外部进程组管理单元 |
+| Service | systemd 服务管理单元 |
+| ManagedOOMPreference | systemd-oomd 选择偏好 |
+| MemoryHigh | 内存软限制和回收压力控制 |
+| MemoryMax | 内存硬限制 |
+| MemorySwapMax | Swap 使用上限 |
+| D-Bus | Linux 进程间通信机制 |
+
+# 附录C：推荐学习路线
+
+建议按照以下顺序学习：
+
+1. Linux 物理内存管理。
+2. Linux Page Cache 和内存回收。
+3. Swap 工作机制。
+4. Kernel OOM Killer。
+5. systemd-oomd。
+6. PSI 内存压力监控。
+7. cgroup v2。
+8. systemd Slice、Scope、Service。
+9. systemd D-Bus API。
+10. Linux 内存容量规划。
+11. VMware 虚拟机内存管理。
+12. Linux 系统资源监控和自动化运维。
+
+完成这些知识点后，不仅能够理解本次 VMware 故障，还能够将这些技术应用到生产 Linux 服务器、容器、数据库和其他高内存负载场景。
+
+---
+
+**文档结束**
+
+**项目当前状态：基础保护机制部署完成，长期稳定性与压力测试仍待验收。**
